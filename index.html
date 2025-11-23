@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Slime MST Organic Network</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.js"></script>
+    <style>
+      body,
+      html {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: black;
+      }
+      canvas {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <script>
+      const AGENT_COUNT = 6000;
+      const AGENT_SPEED = 2.2;
+      const DECAY_RATE = 0.99;
+      const DISCOVERY_RADIUS = 8;
+      let mstComputed = false;
+      let mstReady = false;
+      let mstDelayTimer = 0;
+      const MST_DELAY = 5000;
+      let chemicalLayer;
+      let agents = [];
+      let attractors = [];
+      let connections = [];
+      let pathPoints = [];
+      let gameState = "IDLE";
+
+      function setup() {
+        createCanvas(windowWidth, windowHeight);
+        angleMode(DEGREES);
+        chemicalLayer = createGraphics(width, height);
+        chemicalLayer.background(0, 0);
+        background(0);
+      }
+
+      function draw() {
+        background(0);
+
+        if (gameState === "SIMULATING") {
+          if (mstComputed) {
+            chemicalLayer.background(0, 0, 0, 255 * (1 - 0.96));
+          } else {
+            chemicalLayer.background(0, 0, 0, 255 * (1 - DECAY_RATE));
+          }
+
+          for (let agent of agents) {
+            agent.update();
+            agent.drawOn(chemicalLayer);
+          }
+        }
+
+        image(chemicalLayer, 0, 0);
+
+        noStroke();
+        for (let attractor of attractors) {
+          fill(attractor.discovered ? [255, 215, 0] : [0, 255, 150]);
+          ellipse(attractor.x, attractor.y, 12, 12);
+        }
+
+        if (
+          !mstReady &&
+          !mstComputed &&
+          attractors.length > 1 &&
+          attractors.every((a) => a.discovered)
+        ) {
+          if (mstDelayTimer === 0) {
+            mstDelayTimer = millis();
+          } else if (millis() - mstDelayTimer >= MST_DELAY) {
+            mstReady = true;
+          }
+        }
+
+        if (mstReady && !mstComputed) {
+          computeMST();
+          computePathPoints();
+          chemicalLayer.background(0, 0);
+          mstComputed = true;
+        }
+      }
+
+      function mousePressed() {
+        if (
+          gameState === "IDLE" &&
+          mouseX >= 0 &&
+          mouseX < width &&
+          mouseY >= 0 &&
+          mouseY < height
+        ) {
+          attractors.push({ x: mouseX, y: mouseY, discovered: false });
+        }
+      }
+
+      function keyPressed() {
+        if (key === "s" || key === "S") {
+          if (attractors.length < 1) {
+            console.log("Add at least one food source.");
+            return;
+          }
+          agents = [];
+          for (let i = 0; i < AGENT_COUNT; i++) {
+            agents.push(new Agent());
+          }
+          gameState = "SIMULATING";
+        }
+      }
+
+      class Agent {
+        constructor() {
+          this.x = width / 2;
+          this.y = height / 2;
+          this.heading = random(360);
+          this.speed = AGENT_SPEED;
+          this.rotAngle = 45;
+          this.sensorAngle = 45;
+          this.sensorDist = 10;
+        }
+        angleLerp(a, b, t) {
+          let diff = ((b - a + 540) % 360) - 180;
+          return (a + diff * t + 360) % 360;
+        }
+        update() {
+          // Sensor logic is always active
+          let fSensor = this.senseAt(this.sensorDist, 0);
+          let rSensor = this.senseAt(this.sensorDist, this.sensorAngle);
+          let lSensor = this.senseAt(this.sensorDist, -this.sensorAngle);
+
+          if (fSensor > lSensor && fSensor > rSensor) {
+          } else if (fSensor < lSensor && fSensor < rSensor) {
+            this.heading += random([-this.rotAngle, this.rotAngle]);
+          } else if (lSensor > rSensor) {
+            this.heading -= this.rotAngle;
+          } else if (rSensor > lSensor) {
+            this.heading += this.rotAngle;
+          }
+
+          if (!mstComputed) {
+            // --- DISCOVERY PHASE ---
+            for (let attractor of attractors) {
+              if (
+                !attractor.discovered &&
+                dist(this.x, this.y, attractor.x, attractor.y) <
+                  DISCOVERY_RADIUS
+              ) {
+                attractor.discovered = true;
+              }
+            }
+            let nearest = null;
+            let minD = Infinity;
+            for (let attractor of attractors) {
+              if (!attractor.discovered) {
+                let d = dist(this.x, this.y, attractor.x, attractor.y);
+                if (d < minD) {
+                  minD = d;
+                  nearest = attractor;
+                }
+              }
+            }
+
+            if (nearest) {
+              let targetAngle = atan2(nearest.y - this.y, nearest.x - this.x);
+              this.heading = this.angleLerp(this.heading, targetAngle, 0.05);
+            }
+          } else {
+            // --- NETWORK PHASE ---
+            let nearestPathPoint = null;
+            let minD = Infinity;
+            for (let p of pathPoints) {
+              let d = dist(this.x, this.y, p.x, p.y);
+              if (d < minD) {
+                minD = d;
+                nearestPathPoint = p;
+              }
+            }
+
+            // --- THE FIX ---
+            // Only steer towards the network if it's reasonably close.
+            // This prevents agents from being attracted to points across the screen.
+            if (nearestPathPoint && minD < width / 4) {
+              let networkHeading = atan2(
+                nearestPathPoint.y - this.y,
+                nearestPathPoint.x - this.x
+              );
+              this.heading = this.angleLerp(this.heading, networkHeading, 0.2);
+            }
+          }
+
+          // Universal movement logic
+          let vx = this.speed * cos(this.heading);
+          let vy = this.speed * sin(this.heading);
+          this.x = constrain(this.x + vx, 0, width);
+          this.y = constrain(this.y + vy, 0, height);
+        }
+
+        senseAt(distOffset, angleOffset) {
+          let x = this.x + distOffset * cos(this.heading + angleOffset);
+          let y = this.y + distOffset * sin(this.heading + angleOffset);
+          if (x < 0 || x >= width || y < 0 || y >= height) return 0;
+          return chemicalLayer.get(floor(x), floor(y))[3];
+        }
+
+        drawOn(layer) {
+          layer.noStroke();
+          if (mstComputed) {
+            layer.fill(255, 215, 0, 200);
+            layer.ellipse(this.x, this.y, 2, 2);
+          } else {
+            layer.fill(100, 200, 255, 180);
+            layer.ellipse(this.x, this.y, 1.5, 1.5);
+          }
+        }
+      }
+
+      function computeMST() {
+        connections = [];
+        let nodes = attractors.map((a, idx) => ({ idx, x: a.x, y: a.y }));
+        let connected = [nodes[0]];
+        let remaining = nodes.slice(1);
+
+        while (remaining.length > 0) {
+          let minDist = Infinity;
+          let minEdge = null;
+          let minNode = null;
+          for (let c of connected) {
+            for (let r of remaining) {
+              let d = dist(c.x, c.y, r.x, r.y);
+              if (d < minDist) {
+                minDist = d;
+                minEdge = { a: c, b: r };
+                minNode = r;
+              }
+            }
+          }
+          connections.push(minEdge);
+          connected.push(minNode);
+          remaining = remaining.filter((n) => n !== minNode);
+        }
+      }
+
+      function computePathPoints() {
+        pathPoints = [];
+        for (let conn of connections) {
+          let a = createVector(conn.a.x, conn.a.y);
+          let b = createVector(conn.b.x, conn.b.y);
+          let distance = p5.Vector.dist(a, b);
+          let steps = distance / 10;
+          for (let i = 0; i <= steps; i++) {
+            let p = p5.Vector.lerp(a, b, i / steps);
+            pathPoints.push(p);
+          }
+        }
+      }
+
+      function windowResized() {
+        resizeCanvas(windowWidth, windowHeight);
+        chemicalLayer = createGraphics(width, height);
+        chemicalLayer.background(0, 0);
+      }
+    </script>
+  </body>
+</html>
